@@ -1,0 +1,135 @@
+"""HTTP endpoints for ExpenseFlow.
+
+The router exposes the expense journey: submit, list, fetch, approve, reject.
+FX conversion is stubbed for now (see the TODO in ``create_expense``) — the
+base amount is set equal to the original amount until ``app/fx.py`` lands.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import status as http_status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.models import ApprovalStatus, ConversionStatus, Expense
+from app.schemas import DecisionRequest, ExpenseCreate, ExpenseOut
+
+router = APIRouter(prefix="/expenses", tags=["expenses"])
+
+
+def _get_expense_or_404(db: Session, expense_id: int) -> Expense:
+    """Return the expense with ``expense_id`` or raise ``404 Not Found``."""
+    expense = db.get(Expense, expense_id)
+    if expense is None:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Expense {expense_id} not found",
+        )
+    return expense
+
+
+def assert_pending(expense: Expense) -> None:
+    """Guard the approval state machine: only a PENDING expense may be decided.
+
+    Approving or rejecting an already-decided expense raises ``409 Conflict``
+    rather than silently overwriting the original decision.
+    """
+    if expense.status is not ApprovalStatus.pending:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail=f"Expense {expense.id} is already {expense.status.value}",
+        )
+
+
+@router.post("", response_model=ExpenseOut, status_code=http_status.HTTP_201_CREATED)
+def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Expense:
+    """Submit a new expense.
+
+    Records the expense with approval ``status=pending``. For now the base
+    amount is stubbed equal to the original amount; real FX conversion goes
+    where the TODO below marks.
+    """
+    expense = Expense(
+        description=payload.description,
+        amount_minor=payload.amount_minor,
+        currency=payload.currency,
+        # TODO(FX): look up the real minor-unit exponent per currency (2 for
+        # USD, 0 for JPY) when conversion lands. Stubbed to 2 for the PoC.
+        currency_exponent=2,
+        category=payload.category,
+        submitted_by=payload.submitted_by,
+        status=ApprovalStatus.pending,
+    )
+
+    # TODO(FX): call app/fx.py to fetch the currency->INR rate and compute
+    # amount_base_minor with Decimal + round-half-up, persisting fx_rate and
+    # fx_fetched_at. On a transient outage, leave amount_base_minor NULL and
+    # conversion_status=pending. For the PoC we stub a 1:1 conversion:
+    expense.amount_base_minor = payload.amount_minor
+    expense.conversion_status = ConversionStatus.converted
+
+    db.add(expense)
+    db.commit()
+    db.refresh(expense)
+    return expense
+
+
+@router.get("", response_model=list[ExpenseOut])
+def list_expenses(
+    db: Session = Depends(get_db),
+    status: ApprovalStatus | None = Query(
+        default=None, description="Filter by approval status."
+    ),
+    category: str | None = Query(default=None, description="Filter by category."),
+) -> list[Expense]:
+    """List expenses, optionally filtered by approval ``status`` and ``category``."""
+    stmt = select(Expense)
+    if status is not None:
+        stmt = stmt.where(Expense.status == status)
+    if category is not None:
+        stmt = stmt.where(Expense.category == category)
+    return list(db.scalars(stmt.order_by(Expense.id)).all())
+
+
+@router.get("/{expense_id}", response_model=ExpenseOut)
+def get_expense(expense_id: int, db: Session = Depends(get_db)) -> Expense:
+    """Fetch a single expense by id, or ``404`` if it does not exist."""
+    return _get_expense_or_404(db, expense_id)
+
+
+@router.post("/{expense_id}/approve", response_model=ExpenseOut)
+def approve_expense(
+    expense_id: int,
+    payload: DecisionRequest | None = None,
+    db: Session = Depends(get_db),
+) -> Expense:
+    """Approve a pending expense. ``409`` if it has already been decided."""
+    expense = _get_expense_or_404(db, expense_id)
+    assert_pending(expense)
+    expense.status = ApprovalStatus.approved
+    expense.decision_reason = payload.reason if payload else None
+    expense.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(expense)
+    return expense
+
+
+@router.post("/{expense_id}/reject", response_model=ExpenseOut)
+def reject_expense(
+    expense_id: int,
+    payload: DecisionRequest | None = None,
+    db: Session = Depends(get_db),
+) -> Expense:
+    """Reject a pending expense. ``409`` if it has already been decided."""
+    expense = _get_expense_or_404(db, expense_id)
+    assert_pending(expense)
+    expense.status = ApprovalStatus.rejected
+    expense.decision_reason = payload.reason if payload else None
+    expense.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(expense)
+    return expense
