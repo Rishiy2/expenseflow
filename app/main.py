@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 
 from app.db import init_db
-from app.routes import router
+from app.routes import reports_router, router
 
 load_dotenv()
 
@@ -27,3 +27,4 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="ExpenseFlow API", version="0.1.0", lifespan=lifespan)
 app.include_router(router)
+app.include_router(reports_router)

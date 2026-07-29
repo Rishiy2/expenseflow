@@ -15,10 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.insights import generate_insight
 from app.models import ApprovalStatus, ConversionStatus, Expense
 from app.schemas import DecisionRequest, ExpenseCreate, ExpenseOut
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
+reports_router = APIRouter(prefix="/reports", tags=["reports"])
 
 
 def _get_expense_or_404(db: Session, expense_id: int) -> Expense:
@@ -133,3 +135,24 @@ def reject_expense(
     db.commit()
     db.refresh(expense)
     return expense
+
+
+@reports_router.get("/insights")
+def spending_insights(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Return LLM-generated spending insights across all expenses.
+
+    Loads every expense, reduces each to the fields the insight prompt uses
+    (base-currency minor amount, category, approval status), and delegates to
+    ``generate_insight`` — which degrades to a safe fallback string on any
+    Anthropic API or network error.
+    """
+    expenses = db.scalars(select(Expense).order_by(Expense.id)).all()
+    payload = [
+        {
+            "amount_base_minor": expense.amount_base_minor,
+            "category": expense.category,
+            "status": expense.status.value,
+        }
+        for expense in expenses
+    ]
+    return {"insight": generate_insight(payload)}
