@@ -24,13 +24,16 @@ def _now() -> datetime:
 class ConversionStatus(str, enum.Enum):
     """FX-conversion lifecycle of an expense.
 
-    ``pending``   – not yet converted (or a transient FX outage), retryable.
-    ``converted`` – a real rate was applied; ``amount_base_minor`` is set.
-    ``failed``    – permanent problem (e.g. unsupported currency); not retried.
+    ``pending``        – not yet converted, retryable.
+    ``converted``      – a real rate was applied; ``amount_base_minor`` is set.
+    ``fx_unavailable`` – the rate API was unreachable at submit time; retryable,
+                         ``amount_base_minor`` is left NULL until a later retry.
+    ``failed``         – permanent problem (e.g. unsupported currency); not retried.
     """
 
     pending = "pending"
     converted = "converted"
+    fx_unavailable = "fx_unavailable"
     failed = "failed"
 
 

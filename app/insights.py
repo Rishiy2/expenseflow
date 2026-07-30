@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 
 import anthropic
 from dotenv import load_dotenv
@@ -126,7 +127,12 @@ def generate_insight(expenses: list[dict]) -> dict[str, object]:
 
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
-            client = anthropic.Anthropic()
+            # Strip stray whitespace (e.g. a trailing CR/newline from a CRLF
+            # paste or export) from the key: an unsanitised key produces an
+            # illegal HTTP header, which httpx raises as a LocalProtocolError
+            # and the SDK surfaces as a misleading "Connection error".
+            api_key = os.getenv("ANTHROPIC_API_KEY")
+            client = anthropic.Anthropic(api_key=api_key.strip() if api_key else None)
             response = client.messages.create(
                 model=_MODEL,
                 max_tokens=_MAX_TOKENS,

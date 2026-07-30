@@ -10,7 +10,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models import ApprovalStatus
+from app.models import ApprovalStatus, ConversionStatus
 
 
 class ExpenseCreate(BaseModel):
@@ -55,4 +55,5 @@ class ExpenseOut(BaseModel):
     submitted_by: str
     amount_base_minor: int | None
     status: ApprovalStatus
+    conversion_status: ConversionStatus
     created_at: datetime
