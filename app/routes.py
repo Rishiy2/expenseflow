@@ -17,10 +17,22 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.insights import generate_insight
 from app.models import ApprovalStatus, ConversionStatus, Expense
+from app.sanitize import mask_pii
 from app.schemas import DecisionRequest, ExpenseCreate, ExpenseOut
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
 reports_router = APIRouter(prefix="/reports", tags=["reports"])
+
+
+def _masked_out(expense: Expense) -> ExpenseOut:
+    """Serialise an expense to ``ExpenseOut`` with its ``description`` PII-redacted.
+
+    A read-side safety net: even if a raw (unmasked) row exists in the DB, PII
+    never leaves the API. Masking already-masked text is a no-op, so this is safe
+    to apply unconditionally. The ORM instance itself is not mutated.
+    """
+    out = ExpenseOut.model_validate(expense)
+    return out.model_copy(update={"description": mask_pii(out.description)})
 
 
 def _get_expense_or_404(db: Session, expense_id: int) -> Expense:
@@ -48,7 +60,7 @@ def assert_pending(expense: Expense) -> None:
 
 
 @router.post("", response_model=ExpenseOut, status_code=http_status.HTTP_201_CREATED)
-def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Expense:
+def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> ExpenseOut:
     """Submit a new expense.
 
     Records the expense with approval ``status=pending``. For now the base
@@ -56,7 +68,9 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Exp
     where the TODO below marks.
     """
     expense = Expense(
-        description=payload.description,
+        # Redact PII (emails, phone numbers, card/account digit runs) on write so
+        # sensitive free text is never persisted raw. See app/sanitize.py.
+        description=mask_pii(payload.description),
         amount_minor=payload.amount_minor,
         currency=payload.currency,
         # TODO(FX): look up the real minor-unit exponent per currency (2 for
@@ -77,7 +91,7 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)) -> Exp
     db.add(expense)
     db.commit()
     db.refresh(expense)
-    return expense
+    return _masked_out(expense)
 
 
 @router.get("", response_model=list[ExpenseOut])
@@ -87,20 +101,26 @@ def list_expenses(
         default=None, description="Filter by approval status."
     ),
     category: str | None = Query(default=None, description="Filter by category."),
-) -> list[Expense]:
-    """List expenses, optionally filtered by approval ``status`` and ``category``."""
+) -> list[ExpenseOut]:
+    """List expenses, optionally filtered by approval ``status`` and ``category``.
+
+    Descriptions are PII-redacted in the response as a read-side safety net.
+    """
     stmt = select(Expense)
     if status is not None:
         stmt = stmt.where(Expense.status == status)
     if category is not None:
         stmt = stmt.where(Expense.category == category)
-    return list(db.scalars(stmt.order_by(Expense.id)).all())
+    return [_masked_out(expense) for expense in db.scalars(stmt.order_by(Expense.id))]
 
 
 @router.get("/{expense_id}", response_model=ExpenseOut)
-def get_expense(expense_id: int, db: Session = Depends(get_db)) -> Expense:
-    """Fetch a single expense by id, or ``404`` if it does not exist."""
-    return _get_expense_or_404(db, expense_id)
+def get_expense(expense_id: int, db: Session = Depends(get_db)) -> ExpenseOut:
+    """Fetch a single expense by id, or ``404`` if it does not exist.
+
+    The description is PII-redacted in the response as a read-side safety net.
+    """
+    return _masked_out(_get_expense_or_404(db, expense_id))
 
 
 @router.post("/{expense_id}/approve", response_model=ExpenseOut)
@@ -142,9 +162,12 @@ def spending_insights(db: Session = Depends(get_db)) -> dict[str, object]:
     """Return LLM-generated spending insights across all expenses.
 
     Loads every expense, reduces each to the fields the insight prompt uses
-    (base-currency minor amount, category, approval status), and delegates to
-    ``generate_insight`` — which degrades to a safe fallback string on any
-    Anthropic API or network error.
+    (base-currency minor amount, category, approval status, and the free-text
+    description), and delegates to ``generate_insight``. The raw ``description``
+    is forwarded intentionally: ``generate_insight`` runs it through
+    ``mask_expense`` to redact PII before the API call, and passes it inside the
+    untrusted ``<expense_data>`` block. ``generate_insight`` degrades to a safe
+    fallback object on any Anthropic API or network error.
     """
     expenses = db.scalars(select(Expense).order_by(Expense.id)).all()
     payload = [
@@ -152,6 +175,7 @@ def spending_insights(db: Session = Depends(get_db)) -> dict[str, object]:
             "amount_base_minor": expense.amount_base_minor,
             "category": expense.category,
             "status": expense.status.value,
+            "description": expense.description,
         }
         for expense in expenses
     ]
